@@ -1,0 +1,23 @@
+{
+  "central": {"repo": "elizabeeeth555/ai-flow-core", "sha": "fa5217cd9c3d820f7ce8816754590ab262723383"},
+  "token_expires_on": null,
+  "token_min_days_left": 14,
+  "ci": {"workflow": "ci.yml", "context": "ci-status", "version": 2},
+  "auto_merge": false,
+  "max_rounds": 3,
+  "stall_hours": 3,
+  "test": {"command": ["bash", "-c", "npm ci && npm test"], "timeout_sec": 300},
+  "forbidden_paths": [".ai-flow/*", ".github/*", ".claude/*",
+                      "CLAUDE.md", "*/CLAUDE.md", "AGENTS.md", "*/AGENTS.md",
+                      "docs/WORKFLOW.md", "docs/workflow/*", "docs/CODING_STANDARDS.md",
+                      "docs/REVIEW_FORMAT.md", "docs/review-method.md", "docs/SETUP_CHECKLIST.md", "docs/README.md"],
+  "spec_paths": ["docs/SPEC.md"],
+  "prompt_max_bytes": {"implement": 60000, "fix": 90000, "review": 120000},
+  "design_paths": ["docs/design/*"],
+  "review_thresholds": {"files": 5, "lines": 300},
+  "count_exclude": ["*.lock", "package-lock.json"],
+  "strict_paths": ["Dockerfile", "docker-compose*.yml", "vercel.json", "netlify.toml", "wrangler.toml", "fly.toml"],
+  "subreview": {"model": "gpt-6-luna", "family": "openai-gpt", "prompt": "prompts/subreview.md",
+                "max_input_bytes": 100000, "max_output_tokens": 8000, "monthly_call_limit": 100, "force": false},
+  "failure_log_max_bytes": 8000
+}

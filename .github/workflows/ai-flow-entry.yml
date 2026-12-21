@@ -1,0 +1,65 @@
+# Thin entry: hands an Issue number to the dispatcher of ai-flow-core (central-sha of main's flow.yml).
+# Triggers (design 4.1): issues labeled (flow:start / flow:resume), pull_request closed (ai-generated), workflow_dispatch.
+name: ai-flow-entry
+run-name: "ai-flow-entry ${{ github.event_name }}"
+on:
+  issues:
+    types: [labeled]
+  pull_request:  # (pull_request_target is blocked by default on public repos) same-repo PRs only, checked in the job if
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      issue:
+        type: number
+        required: true
+      agent_stub:
+        description: "sandbox tests only: run the stages with a deterministic stand-in for the agent CLI (none = the real one)"
+        type: choice
+        options: [none, scope, forbidden, fail-loop, bad-output, max-turns, max-turns-both, review-needs-fix]
+        default: none
+permissions: {}
+concurrency:
+  # design 4.1: one repo-wide group for dispatcher jobs (the dispatcher re-reads state each run)
+  group: ai-flow-dispatcher
+  cancel-in-progress: false
+env:
+  AI_FLOW_YAML_VERSION: 3
+jobs:
+  dispatch:
+    if: >-
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && (github.event.label.name == 'flow:start' || github.event.label.name == 'flow:resume')))) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true
+        && github.event.pull_request.base.ref == 'main'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && startsWith(github.event.pull_request.head.ref, 'ai/issue-')
+        && contains(github.event.pull_request.labels.*.name, 'ai-generated'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {ref: main, path: cfg, fetch-depth: 0, persist-credentials: false}
+      - id: central
+        run: jq -r '"repo=\(.central.repo)\nsha=\(.central.sha)"' cfg/.ai-flow/config/flow.yml >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ steps.central.outputs.repo }}
+          ref: ${{ steps.central.outputs.sha }}
+          path: central
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ inputs.issue || github.event.issue.number || '' }}
+          PR_REF: ${{ github.event.pull_request.head.ref }}
+          AI_FLOW_STUB: ${{ inputs.agent_stub == 'none' && '' || inputs.agent_stub }}
+        run: |
+          if [ -z "$ISSUE" ]; then ISSUE="${PR_REF#ai/issue-}"; fi
+          case "$ISSUE" in ""|*[!0-9]*) echo "no issue number"; exit 1;; esac
+          python3 -I central/scripts/dispatcher.py --issue "$ISSUE" --config cfg/.ai-flow --repo-dir cfg
