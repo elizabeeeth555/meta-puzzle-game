@@ -12,7 +12,7 @@
 - [ ] Settings → Environments → 新規 `ai-flow-agent`。Deployment branches を **Selected branches: main のみ**にする（mainで動く段だけがSecretを読める）
 - [ ] ★ `ai-flow-agent` に Secret `CLAUDE_CODE_OAUTH_TOKEN`（`claude setup-token` で発行）を登録。**トークンは1本を全repoで共有**する。原本はパスワードマネージャーに保管し、チャット・ログ・コミットには出さない。各repoへは原本から登録する
 - [ ] ★ `ai-flow-agent` に Secret `OPENAI_API_KEY`（サブレビュー用。使わないなら登録せず、`flow.yml` の `subreview` の扱いを決める）
-- [ ] トークンの失効予定日を `.ai-flow/config/flow.yml` の `token_expires_on`（`YYYY-MM-DD`）に記録する。共有トークンのため、更新時はパスワードマネージャーの原本と全repoのSecret・`token_expires_on` を揃えて更新する。このrepoは**未登録のため `null` のまま**（登録後に記録する）（残り `token_min_days_left` 日を切ると新しい段が始まらない）
+- [ ] トークンの失効予定日を `.ai-flow/config/flow.yml` の `token_expires_on`（`YYYY-MM-DD`）に記録する。共有トークンのため、更新時はパスワードマネージャーの原本と全repoのSecret・`token_expires_on` を揃えて更新する。未登録の間は `null` のままとし、登録後に記録する（残り `token_min_days_left` 日を切ると新しい段が始まらない）
 
 ## C. プロジェクト値の設定（初期設定PR）
 > 初期設定PRは `.github/`・`.ai-flow/` を含むため**厳格マージ**（オーナーの明示承認）。mainが空のときの最初の1回だけ、承認のもと直接反映してよい。
