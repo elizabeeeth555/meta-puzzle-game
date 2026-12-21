@@ -1,0 +1,334 @@
+# Stage runner. Started by the dispatcher (ai-flow-entry), always on main. Config is taken at the lock's flow-sha
+# (main's if that commit predates the review stage: no .ai-flow/roles/review.yml; the dispatcher applies the same rule).
+name: ai-flow-stage
+run-name: "ai-flow-stage ${{ inputs.stage }} #${{ inputs.issue }}"
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        type: choice
+        options: [implement, fix, review, merge]
+        required: true
+      issue:
+        type: number
+        required: true
+      agent_stub:
+        description: "sandbox tests only: deterministic stand-in for the agent CLI. Set by the dispatcher from its own input, never from an Issue"
+        type: choice
+        options: [none, scope, forbidden, fail-loop, bad-output, max-turns, max-turns-both, review-needs-fix]
+        default: none
+      isolate_network:
+        description: "run the tests without network access"
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: ai-flow-issue-${{ inputs.issue }}
+  cancel-in-progress: false
+env:
+  AI_FLOW_YAML_VERSION: 3
+  STAGE: ${{ inputs.stage }}
+  ISSUE: ${{ inputs.issue }}
+jobs:
+  agent:
+    if: github.ref == 'refs/heads/main' && inputs.stage != 'merge'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment:
+      name: ai-flow-agent
+      deployment: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    outputs:
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      patch_sha256: ${{ steps.agent.outputs.patch_sha256 }}
+    steps:
+      - id: lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          lines=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments?per_page=100" \
+            --jq '.[] | select(.user.login=="github-actions[bot]") | .body | split("\n")[0] | select(startswith("<!-- ai-flow:lock "))')
+          sha=$(sed -n 's/.* flow-sha=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$lines")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "the issue needs exactly one lock"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "AI_FLOW_SHA=$sha" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {path: cfg, fetch-depth: 0, persist-credentials: false}
+      - name: select flow config
+        env:
+          LOCK: ${{ steps.lock.outputs.sha }}
+        run: |
+          if git -C cfg cat-file -e "$LOCK:.ai-flow/roles/review.yml" 2>/dev/null; then
+            git -C cfg checkout -q "$LOCK"
+          else
+            git -C cfg cat-file -e "$LOCK^{commit}"
+            echo "the locked commit predates the review stage; using main ($GITHUB_SHA)"
+          fi
+      - id: central
+        run: |
+          jq -r '"repo=\(.central.repo)\nsha=\(.central.sha)"' cfg/.ai-flow/config/flow.yml >> "$GITHUB_OUTPUT"
+          jq -r '"cli=\(.cli_version)"' cfg/.ai-flow/agents/claude-code.yml >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ steps.central.outputs.repo }}
+          ref: ${{ steps.central.outputs.sha }}
+          path: central
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.stage != 'implement' && format('ai/issue-{0}', inputs.issue) || steps.lock.outputs.sha }}
+          path: work
+          fetch-depth: 0
+          persist-credentials: false
+      - name: install agent CLI
+        env:
+          CLI: ${{ steps.central.outputs.cli }}
+        run: npm install -g "@anthropic-ai/claude-code@$CLI"
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I central/scripts/run_stage.py prepare --stage "$STAGE" --issue "$ISSUE" \
+            --config cfg/.ai-flow --config-repo cfg --workdir work --run-dir "$RUNNER_TEMP/run"
+      - id: agent
+        if: steps.prepare.outputs.proceed == 'true'
+        timeout-minutes: 35
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          STUB: ${{ inputs.agent_stub }}
+        run: |
+          # The stand-in applies only to the stages it was written for (central/scripts/stub_agent.py, pinned by central.sha).
+          extra=()
+          case "$STUB:$STAGE" in
+            scope:implement|scope:fix|forbidden:implement|forbidden:fix|fail-loop:implement|fail-loop:fix|bad-output:implement|bad-output:fix|max-turns:review|max-turns-both:review|review-needs-fix:review|review-needs-fix:implement|review-needs-fix:fix)
+              printf '#!/bin/sh\nexec python3 -I "%s/central/scripts/stub_agent.py" "%s" "%s" "$@"\n' "$GITHUB_WORKSPACE" "$STUB" "$STAGE" > "$RUNNER_TEMP/stub-claude"
+              chmod +x "$RUNNER_TEMP/stub-claude"
+              extra=(--claude "$RUNNER_TEMP/stub-claude")
+              echo "::notice::agent stand-in in use: $STUB"
+              ;;
+          esac
+          python3 -I central/scripts/run_stage.py agent --stage "$STAGE" --issue "$ISSUE" \
+            --config cfg/.ai-flow --workdir work --run-dir "$RUNNER_TEMP/run" "${extra[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: agent-out
+          path: ${{ runner.temp }}/run/out/
+          if-no-files-found: error
+      # AI-written code runs from here on: last in the job, no tokens, unprivileged user.
+      - name: test
+        if: steps.agent.outputs.status == 'ok' && inputs.stage != 'review'
+        env:
+          ISOLATE: ${{ inputs.isolate_network }}
+        run: |
+          python3 -I central/scripts/run_stage.py test --config cfg/.ai-flow --workdir work \
+            --test-out "$RUNNER_TEMP/test" --test-user aitest --isolate-network "$ISOLATE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.agent.outputs.status == 'ok' && inputs.stage != 'review'
+        with:
+          name: test-out
+          path: ${{ runner.temp }}/test/
+
+  publish:
+    needs: [agent]
+    if: inputs.stage == 'implement' || inputs.stage == 'fix'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - id: lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          lines=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments?per_page=100" \
+            --jq '.[] | select(.user.login=="github-actions[bot]") | .body | split("\n")[0] | select(startswith("<!-- ai-flow:lock "))')
+          sha=$(sed -n 's/.* flow-sha=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$lines")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "the issue needs exactly one lock"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "AI_FLOW_SHA=$sha" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {path: cfg, fetch-depth: 0, persist-credentials: false}
+      - name: select flow config
+        env:
+          LOCK: ${{ steps.lock.outputs.sha }}
+        run: |
+          if git -C cfg cat-file -e "$LOCK:.ai-flow/roles/review.yml" 2>/dev/null; then
+            git -C cfg checkout -q "$LOCK"
+          else
+            git -C cfg cat-file -e "$LOCK^{commit}"
+            echo "the locked commit predates the review stage; using main ($GITHUB_SHA)"
+          fi
+      - id: central
+        run: jq -r '"repo=\(.central.repo)\nsha=\(.central.sha)"' cfg/.ai-flow/config/flow.yml >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ steps.central.outputs.repo }}
+          ref: ${{ steps.central.outputs.sha }}
+          path: central
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.agent.outputs.base_sha }}
+          path: work
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: agent-out, path: "${{ runner.temp }}/agent-out"}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        continue-on-error: true
+        with: {name: test-out, path: "${{ runner.temp }}/test-out"}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ needs.agent.outputs.base_sha }}
+          PATCH_SHA: ${{ needs.agent.outputs.patch_sha256 }}
+        run: |
+          python3 -I central/scripts/publish.py --stage "$STAGE" --issue "$ISSUE" --config cfg/.ai-flow \
+            --artifacts "$RUNNER_TEMP/agent-out" --tests "$RUNNER_TEMP/test-out" --workdir work \
+            --base-sha "$BASE_SHA" --patch-sha256 "$PATCH_SHA"
+
+  # Review stage, write side. The OpenAI key goes to the sub-review step only; this job never sees the Claude token.
+  publish-review:
+    needs: [agent]
+    if: inputs.stage == 'review'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: ai-flow-agent
+      deployment: false
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - id: lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          lines=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments?per_page=100" \
+            --jq '.[] | select(.user.login=="github-actions[bot]") | .body | split("\n")[0] | select(startswith("<!-- ai-flow:lock "))')
+          sha=$(sed -n 's/.* flow-sha=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$lines")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "the issue needs exactly one lock"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "AI_FLOW_SHA=$sha" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {path: cfg, fetch-depth: 0, persist-credentials: false}
+      - name: select flow config
+        env:
+          LOCK: ${{ steps.lock.outputs.sha }}
+        run: |
+          if git -C cfg cat-file -e "$LOCK:.ai-flow/roles/review.yml" 2>/dev/null; then
+            git -C cfg checkout -q "$LOCK"
+          else
+            git -C cfg cat-file -e "$LOCK^{commit}"
+            echo "the locked commit predates the review stage; using main ($GITHUB_SHA)"
+          fi
+      - id: central
+        run: jq -r '"repo=\(.central.repo)\nsha=\(.central.sha)"' cfg/.ai-flow/config/flow.yml >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ steps.central.outputs.repo }}
+          ref: ${{ steps.central.outputs.sha }}
+          path: central
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.agent.outputs.base_sha }}
+          path: work
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: agent-out, path: "${{ runner.temp }}/agent-out"}
+      - name: sub-review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          python3 -I central/scripts/subreview.py --issue "$ISSUE" --config cfg/.ai-flow \
+            --artifacts "$RUNNER_TEMP/agent-out" --workdir work --out "$RUNNER_TEMP/subreview.json"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I central/scripts/publish.py --stage review --issue "$ISSUE" --config cfg/.ai-flow \
+            --artifacts "$RUNNER_TEMP/agent-out" --subreview "$RUNNER_TEMP/subreview.json"
+
+  # Merge gate. No agent runs and nothing from the PR is executed. auto_merge=false only reports GO.
+  merge:
+    if: github.ref == 'refs/heads/main' && inputs.stage == 'merge'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      statuses: read
+    steps:
+      - id: lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          lines=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments?per_page=100" \
+            --jq '.[] | select(.user.login=="github-actions[bot]") | .body | split("\n")[0] | select(startswith("<!-- ai-flow:lock "))')
+          sha=$(sed -n 's/.* flow-sha=\([0-9a-f]\{40\}\) .*/\1/p' <<<"$lines")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "the issue needs exactly one lock"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "AI_FLOW_SHA=$sha" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {path: cfg, fetch-depth: 0, persist-credentials: false}
+      - name: select flow config
+        env:
+          LOCK: ${{ steps.lock.outputs.sha }}
+        run: |
+          if git -C cfg cat-file -e "$LOCK:.ai-flow/roles/review.yml" 2>/dev/null; then
+            git -C cfg checkout -q "$LOCK"
+          else
+            git -C cfg cat-file -e "$LOCK^{commit}"
+            echo "the locked commit predates the review stage; using main ($GITHUB_SHA)"
+          fi
+      - id: central
+        run: jq -r '"repo=\(.central.repo)\nsha=\(.central.sha)"' cfg/.ai-flow/config/flow.yml >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ steps.central.outputs.repo }}
+          ref: ${{ steps.central.outputs.sha }}
+          path: central
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I central/scripts/merge.py --issue "$ISSUE" --config cfg/.ai-flow --repo-dir cfg
+
+  cleanup:
+    needs: [agent, publish, publish-review, merge]
+    if: always() && (contains(needs.*.result,'failure') || contains(needs.*.result,'cancelled'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # If the comments cannot be read, write nothing: a marker here would override the stage's own result.
+          if ! lines=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments?per_page=100" \
+            --jq '.[] | select(.user.login=="github-actions[bot]") | .body | split("\n")[0]'); then
+            echo "::warning::could not read the comments; writing nothing"
+            exit 0
+          fi
+          n=$(grep -c "ai-flow:stage .*run-id=$GITHUB_RUN_ID " <<<"$lines" || true)
+          if [ "$n" = 0 ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" -f body="<!-- ai-flow:stage name=$STAGE status=failed result=workflow_failed run-id=$GITHUB_RUN_ID -->
+          **$STAGE**: \`workflow_failed\` ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            # The stage died before its publish step: nothing else wakes the dispatcher, so the Issue would stay running.
+            gh workflow run ai-flow-entry.yml -R "$GITHUB_REPOSITORY" --ref main -f issue="$ISSUE" \
+              || echo "::warning::the dispatcher was not woken"
+          else
+            echo "stage marker already written"
+          fi
